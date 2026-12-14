@@ -1,0 +1,50 @@
+manifestVersion: 1
+name: "@dodgy-cloud/mattermost"
+version: "2026.12.13.1"
+license: "MIT"
+description: |
+  Manage a Mattermost server through its REST API (v4): users, teams,
+  channels and memberships, server configuration, and system health.
+
+  - Users: list, get, create (password or SSO), update, set system roles,
+    deactivate and reactivate.
+  - Teams: list, get, create, update (including open/invite), archive,
+    restore, and add or remove members, optionally as team admins.
+  - Channels: list (public, private, archived), get, create, update
+    (including public/private conversion), archive, restore, and add or
+    remove members, optionally as channel admins.
+  - Configuration: read it, and patch settings after checking each one
+    against the live configuration (unknown keys, wrong types, settings
+    fixed by environment variables), with before/after values recorded and
+    secrets redacted.
+  - Health: ping with database and file store status, version, and usage
+    counts, recorded so workflows can branch on it.
+
+  Changes are idempotent and nothing is deleted permanently: users are
+  deactivated, and teams and channels archived.
+
+  ## Usage
+
+  ```bash
+  swamp extension pull @dodgy-cloud/mattermost
+  swamp behavior create @dodgy-cloud/mattermost mattermost
+  # globalArguments:
+  #   url: https://chat.example.com
+  #   token: ${{ vault.get(default, MATTERMOST_TOKEN) }}
+  swamp behavior run mattermost health_check --json
+  ```
+
+  The token is a system admin's personal access token, kept in a vault.
+behaviors:
+  - mattermost.ts
+additionalFiles:
+  - LICENSE.txt
+  - README.md
+platforms: []
+labels:
+  - mattermost
+  - chat
+  - administration
+  - users
+  - config
+  - monitoring
