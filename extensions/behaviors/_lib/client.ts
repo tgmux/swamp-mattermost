@@ -105,13 +105,24 @@ export class MattermostClient {
 
   /** Creates a client for the server and token in `opts`. */
   constructor(opts: ClientOptions) {
+    if (!TOKEN_PATTERN.test(opts.token)) {
+      // Never echo the value: it is a credential.
+      throw new Error(
+        "The Mattermost token contains spaces, line breaks or other characters a token cannot have; re-store it in the vault without them",
+      );
+    }
     this.#root = apiRoot(opts.baseUrl);
     this.#token = opts.token;
     this.#timeoutMs = opts.timeoutMs ?? 30_000;
     this.#maxRetries = opts.maxRetries ?? 3;
     this.#signal = opts.signal;
-    this.#sleep = opts.sleep ??
-      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.#sleep = opts.sleep ?? ((ms) => abortableSleep(ms, opts.signal));
+  }
+
+  /** Removes the token from text that may end up in errors, logs or records. */
+  #redact(text: string): string {
+    // Real tokens are 26 characters; a very short test token would mangle text.
+    return this.#token.length >= 8 ? text.split(this.#token).join("[token]") : text;
   }
 
   /** Sends a GET and returns the parsed body. */
@@ -172,7 +183,7 @@ export class MattermostClient {
         if (this.#signal?.aborted) throw err;
         const detail = timeout.aborted
           ? `timed out after ${this.#timeoutMs} ms`
-          : `request failed: ${err instanceof Error ? err.message : String(err)}`;
+          : `request failed: ${this.#redact(err instanceof Error ? err.message : String(err))}`;
         if (method === "GET" && attempt < this.#maxRetries) {
           await this.#sleep(backoff(attempt));
           continue;
@@ -188,7 +199,16 @@ export class MattermostClient {
         continue;
       }
 
-      const text = await res.text();
+      let text: string;
+      try {
+        text = this.#redact(await res.text());
+      } catch (err) {
+        if (this.#signal?.aborted) throw err;
+        const detail = timeout.aborted
+          ? `timed out after ${this.#timeoutMs} ms reading the response`
+          : `reading the response failed: ${this.#redact(err instanceof Error ? err.message : String(err))}`;
+        throw new MattermostApiError(method, path, res.status, detail);
+      }
       if (!res.ok) throw errorFromBody(method, path, res, text);
       let body: unknown = null;
       if (text.length > 0) {
@@ -233,15 +253,33 @@ export class MattermostClient {
       }
       items.push(...batch);
       const lastPage = batch.length < MAX_PER_PAGE;
-      if (items.length >= limit) {
-        return {
-          items: items.slice(0, limit),
-          truncated: items.length > limit || !lastPage,
-        };
-      }
+      if (items.length > limit) return { items: items.slice(0, limit), truncated: true };
       if (lastPage) return { items, truncated: false };
+      if (items.length === limit) {
+        // Exactly at the limit on a full page: look one page ahead to tell.
+        const next = await this.get<T[] | null>(path, { ...query, page: page + 1, per_page: MAX_PER_PAGE });
+        return { items, truncated: Array.isArray(next) && next.length > 0 };
+      }
     }
   }
+}
+
+/** Tokens are printable ASCII without spaces. */
+const TOKEN_PATTERN = /^[\x21-\x7e]+$/;
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function backoff(attempt: number): number {

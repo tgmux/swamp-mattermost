@@ -33,7 +33,14 @@ export class FakeMattermost {
   channelMembers = new Map<string, Obj>();
   /** The server configuration (secrets as Mattermost masks them). */
   config: Obj = {
-    ServiceSettings: { SiteURL: "https://chat.example.com", EnableCustomEmoji: false, MaximumLoginAttempts: 10 },
+    ServiceSettings: {
+      SiteURL: "https://chat.example.com",
+      EnableCustomEmoji: false,
+      MaximumLoginAttempts: 10,
+      EnableUserAccessTokens: false,
+      SplitKey: "",
+      ExtraObject: null,
+    },
     EmailSettings: { SMTPServer: "smtp.example.com", SMTPPassword: "********", EnableSignUpWithEmail: true },
     PluginSettings: { Enable: true, Plugins: {} },
   };
@@ -43,6 +50,15 @@ export class FakeMattermost {
   ignoredOnPatch = new Set<string>();
   /** What `GET /system/ping` returns, or a status to fail with. */
   ping: Obj | number = { status: "OK", database_status: "OK", filestore_status: "OK", ActiveSearchBackend: "database" };
+  /** Role names the permission scheme uses; a custom scheme renames them. */
+  roleNames = {
+    teamUser: "team_user",
+    teamAdmin: "team_admin",
+    channelUser: "channel_user",
+    channelAdmin: "channel_admin",
+  };
+  /** The account the token belongs to (created on first use). */
+  me: Obj | null = null;
   /** Every request received, as `METHOD /path`. */
   log: string[] = [];
 
@@ -157,7 +173,10 @@ export class FakeMattermost {
       merge(this.config, body ?? {}, []);
       return json(structuredClone(this.config));
     }
-    if (path === "/users/me") return json(this.addUser("admin-me"));
+    if (path === "/users/me") {
+      this.me ??= this.addUser("admin-me", { roles: "system_user system_admin" });
+      return json(this.me);
+    }
 
     // ---- users
     if (seg[0] === "users") {
@@ -226,7 +245,10 @@ export class FakeMattermost {
           const member = {
             team_id: t.id,
             user_id: body!.user_id,
-            roles: existing && existing.delete_at === 0 ? existing.roles : "team_user",
+            roles: existing && existing.delete_at === 0 ? existing.roles : this.roleNames.teamUser,
+            scheme_user: true,
+            scheme_admin: existing && existing.delete_at === 0 ? existing.scheme_admin : false,
+            scheme_guest: false,
             delete_at: 0,
           };
           this.teamMembers.set(key, member);
@@ -240,8 +262,9 @@ export class FakeMattermost {
           member.delete_at = Date.now();
           return json({ status: "OK" });
         }
-        if (seg[4] === "roles") {
-          member.roles = body!.roles;
+        if (seg[4] === "schemeRoles") {
+          member.scheme_admin = body!.scheme_admin;
+          member.roles = [this.roleNames.teamUser, ...(body!.scheme_admin ? [this.roleNames.teamAdmin] : [])].join(" ");
           return json({ status: "OK" });
         }
       }
@@ -283,7 +306,14 @@ export class FakeMattermost {
               status_code: 404,
             }, 404);
           }
-          const member = { channel_id: c.id, user_id: body!.user_id, roles: "channel_user" };
+          const member: Obj = {
+            channel_id: c.id,
+            user_id: body!.user_id,
+            roles: this.roleNames.channelUser,
+            scheme_user: true,
+            scheme_admin: false,
+            scheme_guest: false,
+          };
           this.channelMembers.set(`${c.id}/${body!.user_id}`, member);
           return json(member, 201);
         }
@@ -295,8 +325,12 @@ export class FakeMattermost {
           this.channelMembers.delete(key);
           return json({ status: "OK" });
         }
-        if (seg[4] === "roles") {
-          member.roles = body!.roles;
+        if (seg[4] === "schemeRoles") {
+          member.scheme_admin = body!.scheme_admin;
+          member.roles = [this.roleNames.channelUser, ...(body!.scheme_admin ? [this.roleNames.channelAdmin] : [])]
+            .join(
+              " ",
+            );
           return json({ status: "OK" });
         }
       }

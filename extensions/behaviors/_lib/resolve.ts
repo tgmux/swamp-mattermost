@@ -15,6 +15,19 @@ export function looksLikeId(ref: string): boolean {
   return ID_PATTERN.test(ref);
 }
 
+/**
+ * Normalises a reference: trimmed and lowercased (Mattermost names and ids
+ * are lowercase). Rejects references that could never name anything and
+ * would otherwise turn into a different URL (".", "..", "/", "?", "#").
+ */
+export function cleanRef(kind: string, ref: string): string {
+  const r = ref.trim().toLowerCase();
+  if (r === "" || r === "." || r === ".." || /[/?#\\\s]/.test(r)) {
+    throw new Error(`Invalid ${kind} reference ${JSON.stringify(ref)}: use an id or a name`);
+  }
+  return r;
+}
+
 /** Thrown when a user, team or channel does not exist. */
 export class NotFoundError extends Error {
   /** Builds the error for a missing `kind` named `ref`. */
@@ -39,15 +52,21 @@ async function getOrNull(
 
 /** Finds a user by id, username (with or without `@`) or email; null when none matches. */
 export async function findUser(client: MattermostClient, ref: string): Promise<ApiObject | null> {
-  const r = ref.trim();
+  const r = cleanRef("user", ref);
   let user: ApiObject | null = null;
   if (r.includes("@") && !r.startsWith("@")) {
     user = await getOrNull(client, `/users/email/${encodeURIComponent(r)}`);
   } else {
-    const name = r.replace(/^@/, "");
+    const name = cleanRef("user", r.replace(/^@/, ""));
     if (looksLikeId(name)) user = await getOrNull(client, `/users/${name}`);
     user ??= await getOrNull(client, `/users/username/${encodeURIComponent(name)}`);
   }
+  return user ? requireObject(user, "user") : null;
+}
+
+/** Finds a user by exact username only; null when none has it. */
+export async function findUserByUsername(client: MattermostClient, username: string): Promise<ApiObject | null> {
+  const user = await getOrNull(client, `/users/username/${encodeURIComponent(cleanRef("username", username))}`);
   return user ? requireObject(user, "user") : null;
 }
 
@@ -60,7 +79,7 @@ export async function resolveUser(client: MattermostClient, ref: string): Promis
 
 /** Finds a team by id or name; null when none matches. */
 export async function findTeam(client: MattermostClient, ref: string): Promise<ApiObject | null> {
-  const r = ref.trim();
+  const r = cleanRef("team", ref);
   let team: ApiObject | null = null;
   if (looksLikeId(r)) team = await getOrNull(client, `/teams/${r}`);
   team ??= await getOrNull(client, `/teams/name/${encodeURIComponent(r)}`);
@@ -79,7 +98,7 @@ export async function resolveTeam(client: MattermostClient, ref: string): Promis
  * null when none matches. A channel id from another team does not match.
  */
 export async function findChannel(client: MattermostClient, team: ApiObject, ref: string): Promise<ApiObject | null> {
-  const r = ref.trim().replace(/^~/, "");
+  const r = cleanRef("channel", ref.trim().replace(/^~/, ""));
   let channel: ApiObject | null = null;
   if (looksLikeId(r)) {
     channel = await getOrNull(client, `/channels/${r}`);

@@ -32,7 +32,7 @@ import {
   UserListSchema,
   UserSchema,
 } from "./_lib/records.ts";
-import { findChannel, findTeam, findUser, resolveChannel, resolveTeam, resolveUser } from "./_lib/resolve.ts";
+import { findChannel, findTeam, findUserByUsername, resolveChannel, resolveTeam, resolveUser } from "./_lib/resolve.ts";
 import {
   describeChanges,
   flattenTruePaths,
@@ -40,12 +40,15 @@ import {
   type JsonObject,
   patchLeaves,
   pickSections,
+  redactConfig,
   validatePatch,
 } from "./_lib/config_patch.ts";
 
 /** The definition's connection settings. */
 const GlobalArgsSchema = z.object({
-  url: z.string().url().describe("Server address, e.g. https://chat.example.com"),
+  url: z.string().url().refine((u) => !/^[a-z]+:\/\/[^/]*@/i.test(u), {
+    message: "url must not contain a user name or password; put credentials in the token",
+  }).describe("Server address, e.g. https://chat.example.com. Use https: the token is sent with every request"),
   token: z.string().min(1).meta({ sensitive: true }).describe(
     "Personal access token (or bot token) of a system admin. Supply it as ${{ vault.get(<vault>, MATTERMOST_TOKEN) }}; never pass the literal value",
   ),
@@ -101,8 +104,16 @@ const ListUsersArgs = z.object({
 
 const UserArgs = z.object({ user: userRef });
 
+const allowSelf = z.boolean().default(false).describe(
+  "Allow the change on the account the token belongs to, which can lock this definition out",
+);
+const DeactivateUserArgs = z.object({ user: userRef, allowSelf });
+
 const CreateUserArgs = z.object({
-  username: z.string().min(1).describe("Username: lowercase letters, digits, '.', '-' and '_'"),
+  username: z.string().regex(
+    /^[a-z][a-z0-9._-]{2,21}$/,
+    "3-22 characters: lowercase letters, digits, '.', '-' and '_', starting with a letter",
+  ).describe("Username: lowercase letters, digits, '.', '-' and '_'"),
   email: z.string().email(),
   password: z.string().min(1).optional().meta({ sensitive: true }).describe(
     "Initial password, for email/password accounts. Supply it as ${{ vault.get(<vault>, <key>) }}. Leave it out when authService is set",
@@ -134,6 +145,7 @@ const SetUserRolesArgs = z.object({
   roles: z.array(z.string().min(1)).min(1).describe(
     'System roles, replacing the current ones; must include system_user, e.g. ["system_user", "system_admin"]',
   ),
+  allowSelf,
 });
 
 const ListTeamsArgs = z.object({ limit });
@@ -229,8 +241,12 @@ const HealthArgs = z.object({
 // Record names. Team and channel names cannot contain "." and usernames
 // cannot contain "@", so these separators keep every name unambiguous; the
 // listings use plural prefixes no single record shares.
+// Usernames may end in ".", which Windows does not allow at the end of a
+// path segment; "%" cannot appear in a username, so %2E keeps names unique.
+const portable = (name: unknown) => String(name).replace(/\.$/, "%2E");
+
 function userInstance(username: string): string {
-  return `user-${username}`;
+  return `user-${portable(username)}`;
 }
 function teamInstance(name: string): string {
   return `team-${name}`;
@@ -239,25 +255,46 @@ function channelInstance(teamName: string, name: string): string {
   return `channel-${teamName}.${name}`;
 }
 function teamMemberInstance(teamName: unknown, username: unknown): string {
-  return `membership-team-${teamName}@${username}`;
+  return `membership-team-${teamName}@${portable(username)}`;
 }
 function channelMemberInstance(teamName: unknown, channelName: unknown, username: unknown): string {
-  return `membership-channel-${teamName}.${channelName}@${username}`;
+  return `membership-channel-${teamName}.${channelName}@${portable(username)}`;
 }
 
 async function writeUser(ctx: Ctx, u: ApiObject) {
   const record = toUser(u, now());
-  return await ctx.writeResource("user", userInstance(record.username), record);
+  const handle = await ctx.writeResource("user", userInstance(record.username), record);
+  ctx.logger.info("Recorded user {username} (active: {active})", { username: record.username, active: record.active });
+  return handle;
 }
 
 async function writeTeam(ctx: Ctx, t: ApiObject) {
   const record = toTeam(t, now());
-  return await ctx.writeResource("team", teamInstance(record.name), record);
+  const handle = await ctx.writeResource("team", teamInstance(record.name), record);
+  ctx.logger.info("Recorded team {name} (archived: {archived})", { name: record.name, archived: record.archived });
+  return handle;
 }
 
 async function writeChannel(ctx: Ctx, c: ApiObject, teamName: string) {
   const record = toChannel(c, teamName, now());
-  return await ctx.writeResource("channel", channelInstance(teamName, record.name), record);
+  const handle = await ctx.writeResource("channel", channelInstance(teamName, record.name), record);
+  ctx.logger.info("Recorded channel {team}.{name} (archived: {archived})", {
+    team: teamName,
+    name: record.name,
+    archived: record.archived,
+  });
+  return handle;
+}
+
+/** Throws unless `allowSelf`, when `user` is the account the token belongs to. */
+async function guardSelf(client: MattermostClient, user: ApiObject, action: string, allowSelf: boolean | undefined) {
+  if (allowSelf) return;
+  const me = requireObject(await client.get("/users/me"), "user");
+  if (me.id === user.id) {
+    throw new Error(
+      `Refusing to ${action} ${user.username}: it is the account this token belongs to, and the change could lock this definition out. Pass allowSelf: true to do it anyway`,
+    );
+  }
 }
 
 function defined(o: Record<string, unknown>): Record<string, unknown> {
@@ -270,23 +307,40 @@ function requireChanges(body: Record<string, unknown>, extra: unknown, what: str
   }
 }
 
-async function membershipRoles(client: MattermostClient, path: string): Promise<{ member: boolean; roles: string[] }> {
+type MemberState = { member: boolean; admin: boolean; guest: boolean; roles: string[] };
+
+const NOT_MEMBER: MemberState = { member: false, admin: false, guest: false, roles: [] };
+
+/**
+ * Reads a team or channel membership. Admin and guest status come from the
+ * scheme flags, which hold under custom permission schemes whose role names
+ * differ from the built-in team_admin / channel_admin.
+ */
+async function memberState(client: MattermostClient, path: string): Promise<MemberState> {
   try {
     const m = await client.get<ApiObject>(path);
-    const deleted = typeof m.delete_at === "number" && m.delete_at > 0;
-    return { member: !deleted, roles: deleted ? [] : splitRoles(m.roles) };
+    if (typeof m.delete_at === "number" && m.delete_at > 0) return NOT_MEMBER;
+    return { member: true, admin: m.scheme_admin === true, guest: m.scheme_guest === true, roles: splitRoles(m.roles) };
   } catch (err) {
-    if (err instanceof MattermostApiError && err.status === 404) return { member: false, roles: [] };
+    if (err instanceof MattermostApiError && err.status === 404) return NOT_MEMBER;
     throw err;
   }
 }
 
-function withAdminRole(roles: string[], base: string, adminRole: string, admin: boolean | undefined): string[] | null {
-  if (admin === undefined) return null;
-  const has = roles.includes(adminRole);
-  if (has === admin) return null;
-  const rest = roles.filter((r) => r !== adminRole && r !== base);
-  return [base, ...(admin ? [adminRole] : []), ...rest];
+/** Makes a member an admin or a plain member through the scheme-roles endpoint; true when it changed anything. */
+async function setSchemeAdmin(
+  client: MattermostClient,
+  ctx: Ctx,
+  path: string,
+  state: MemberState,
+  admin: boolean | undefined,
+  who: string,
+): Promise<boolean> {
+  if (admin === undefined || state.admin === admin) return false;
+  if (state.guest) throw new Error(`${who} is a guest; guests cannot be made admins`);
+  ctx.logger.info("Setting admin of {who} to {admin}", { who, admin });
+  await client.put(`${path}/schemeRoles`, { scheme_admin: admin, scheme_user: true });
+  return true;
 }
 
 // ---------------------------------------------------------------- behavior
@@ -402,15 +456,18 @@ export const behavior = {
       arguments: CreateUserArgs,
       execute: async (args: z.infer<typeof CreateUserArgs>, ctx: Ctx) => {
         const client = clientFor(ctx);
-        if (!args.password && !args.authService) {
+        if (args.authService) {
+          if (args.password) throw new Error("create_user: pass a password or an authService, not both");
+          if (!args.authData) {
+            throw new Error(
+              `create_user: authData (the account's id in ${args.authService}) is required with authService`,
+            );
+          }
+        } else if (!args.password) {
           throw new Error("create_user needs a password, or an authService (with authData) for an SSO account");
         }
-        if (args.authService && !args.authData && args.authService !== "ldap") {
-          throw new Error(
-            `create_user: authData (the account's id in ${args.authService}) is required with authService`,
-          );
-        }
-        const existing = await findUser(client, args.username);
+        // Exact username only: a fuzzy lookup could match a different account by email or id.
+        const existing = await findUserByUsername(client, args.username);
         if (existing) {
           ctx.logger.info("User {username} already exists; not creating it", { username: args.username });
           if (String(existing.email).toLowerCase() !== args.email.toLowerCase()) {
@@ -491,20 +548,24 @@ export const behavior = {
           return { dataHandles: [await writeUser(ctx, user)] };
         }
         ctx.logger.info("Setting roles of {username} to {roles}", { username: user.username, roles: wanted.join(" ") });
+        if (current.includes("system_admin") && !wanted.includes("system_admin")) {
+          await guardSelf(client, user, "remove system_admin from", args.allowSelf);
+        }
         await client.put(`/users/${user.id}/roles`, { roles: wanted.join(" ") });
         return { dataHandles: [await writeUser(ctx, await resolveUser(client, String(user.id)))] };
       },
     },
     deactivate_user: {
       description: "Deactivate a user account and end its sessions (reversible with activate_user)",
-      arguments: UserArgs,
-      execute: async (args: z.infer<typeof UserArgs>, ctx: Ctx) => {
+      arguments: DeactivateUserArgs,
+      execute: async (args: z.infer<typeof DeactivateUserArgs>, ctx: Ctx) => {
         const client = clientFor(ctx);
         const user = await resolveUser(client, args.user);
         if (typeof user.delete_at === "number" && user.delete_at > 0) {
           ctx.logger.info("User {username} is already deactivated", { username: user.username });
           return { dataHandles: [await writeUser(ctx, user)] };
         }
+        await guardSelf(client, user, "deactivate", args.allowSelf);
         ctx.logger.info("Deactivating user {username}", { username: user.username });
         await client.delete(`/users/${user.id}`);
         return { dataHandles: [await writeUser(ctx, await resolveUser(client, String(user.id)))] };
@@ -566,6 +627,15 @@ export const behavior = {
         const existing = await findTeam(client, args.name);
         if (existing) {
           ctx.logger.info("Team {name} already exists; not creating it", { name: args.name });
+          const wantType = (args.type ?? "invite") === "open" ? "O" : "I";
+          if (existing.type !== wantType || existing.display_name !== args.displayName) {
+            ctx.logger.warning(
+              "Existing team {name} differs from the request (type or display name); use update_team to change it",
+              {
+                name: args.name,
+              },
+            );
+          }
           if (typeof existing.delete_at === "number" && existing.delete_at > 0) {
             ctx.logger.warning("Existing team {name} is archived; run restore_team to restore it", { name: args.name });
           }
@@ -661,24 +731,18 @@ export const behavior = {
         const team = await resolveTeam(client, args.team);
         const user = await resolveUser(client, args.user);
         const path = `/teams/${team.id}/members/${user.id}`;
-        let state = await membershipRoles(client, path);
+        let state = await memberState(client, path);
         let changed = false;
         if (!state.member) {
           ctx.logger.info("Adding {username} to team {team}", { username: user.username, team: team.name });
           await client.post(`/teams/${team.id}/members`, { team_id: team.id, user_id: user.id });
-          state = await membershipRoles(client, path);
+          state = await memberState(client, path);
           changed = true;
         } else {
           ctx.logger.info("{username} is already in team {team}", { username: user.username, team: team.name });
         }
-        const roles = withAdminRole(state.roles, "team_user", "team_admin", args.admin);
-        if (roles) {
-          ctx.logger.info("Setting team roles of {username} to {roles}", {
-            username: user.username,
-            roles: roles.join(" "),
-          });
-          await client.put(`${path}/roles`, { roles: roles.join(" ") });
-          state = await membershipRoles(client, path);
+        if (await setSchemeAdmin(client, ctx, path, state, args.admin, `${user.username} in team ${team.name}`)) {
+          state = await memberState(client, path);
           changed = true;
         }
         const handle = await ctx.writeResource("membership", teamMemberInstance(team.name, user.username), {
@@ -690,6 +754,7 @@ export const behavior = {
           userId: String(user.id),
           username: String(user.username),
           member: state.member,
+          admin: state.admin,
           roles: state.roles,
           changed,
           updatedAt: now(),
@@ -705,7 +770,7 @@ export const behavior = {
         const team = await resolveTeam(client, args.team);
         const user = await resolveUser(client, args.user);
         const path = `/teams/${team.id}/members/${user.id}`;
-        const state = await membershipRoles(client, path);
+        const state = await memberState(client, path);
         if (state.member) {
           ctx.logger.info("Removing {username} from team {team}", { username: user.username, team: team.name });
           await client.delete(path);
@@ -721,6 +786,7 @@ export const behavior = {
           userId: String(user.id),
           username: String(user.username),
           member: false,
+          admin: false,
           roles: [],
           changed: state.member,
           updatedAt: now(),
@@ -745,18 +811,16 @@ export const behavior = {
           private: `/teams/${team.id}/channels/private`,
           archived: `/teams/${team.id}/channels/deleted`,
         };
+        // Read each kind up to the limit, then merge: truncated is true only
+        // when channels were actually left out.
         const seen = new Map<string, ApiObject>();
         let truncated = false;
         for (const which of include) {
-          const remaining = max - seen.size;
-          if (remaining <= 0) {
-            truncated = true;
-            break;
-          }
-          const page = await client.paginate<ApiObject>(paths[which], {}, remaining);
+          const page = await client.paginate<ApiObject>(paths[which], {}, max);
           truncated ||= page.truncated;
           for (const c of page.items) seen.set(String(c.id), c);
         }
+        truncated ||= seen.size > max;
         const channels = [...seen.values()].slice(0, max).map((c) => {
           const r = toChannel(c, String(team.name), "");
           return { id: r.id, name: r.name, displayName: r.displayName, type: r.type, archived: r.archived };
@@ -800,6 +864,13 @@ export const behavior = {
             name: args.name,
             team: team.name,
           });
+          const wantType = (args.type ?? "public") === "private" ? "P" : "O";
+          if (existing.type !== wantType || existing.display_name !== args.displayName) {
+            ctx.logger.warning(
+              "Existing channel {name} differs from the request (type or display name); use update_channel to change it",
+              { name: args.name },
+            );
+          }
           if (typeof existing.delete_at === "number" && existing.delete_at > 0) {
             ctx.logger.warning("Existing channel {name} is archived; run restore_channel to restore it", {
               name: args.name,
@@ -900,7 +971,7 @@ export const behavior = {
         const channel = await resolveChannel(client, team, args.channel);
         const user = await resolveUser(client, args.user);
         const path = `/channels/${channel.id}/members/${user.id}`;
-        let state = await membershipRoles(client, path);
+        let state = await memberState(client, path);
         let changed = false;
         if (!state.member) {
           ctx.logger.info("Adding {username} to channel {channel}", { username: user.username, channel: channel.name });
@@ -914,7 +985,7 @@ export const behavior = {
             }
             throw err;
           }
-          state = await membershipRoles(client, path);
+          state = await memberState(client, path);
           changed = true;
         } else {
           ctx.logger.info("{username} is already in channel {channel}", {
@@ -922,14 +993,17 @@ export const behavior = {
             channel: channel.name,
           });
         }
-        const roles = withAdminRole(state.roles, "channel_user", "channel_admin", args.admin);
-        if (roles) {
-          ctx.logger.info("Setting channel roles of {username} to {roles}", {
-            username: user.username,
-            roles: roles.join(" "),
-          });
-          await client.put(`${path}/roles`, { roles: roles.join(" ") });
-          state = await membershipRoles(client, path);
+        if (
+          await setSchemeAdmin(
+            client,
+            ctx,
+            path,
+            state,
+            args.admin,
+            `${user.username} in channel ${team.name}.${channel.name}`,
+          )
+        ) {
+          state = await memberState(client, path);
           changed = true;
         }
         const handle = await ctx.writeResource(
@@ -944,6 +1018,7 @@ export const behavior = {
             userId: String(user.id),
             username: String(user.username),
             member: state.member,
+            admin: state.admin,
             roles: state.roles,
             changed,
             updatedAt: now(),
@@ -961,7 +1036,7 @@ export const behavior = {
         const channel = await resolveChannel(client, team, args.channel);
         const user = await resolveUser(client, args.user);
         const path = `/channels/${channel.id}/members/${user.id}`;
-        const state = await membershipRoles(client, path);
+        const state = await memberState(client, path);
         if (state.member) {
           ctx.logger.info("Removing {username} from channel {channel}", {
             username: user.username,
@@ -983,6 +1058,7 @@ export const behavior = {
             userId: String(user.id),
             username: String(user.username),
             member: false,
+            admin: false,
             roles: [],
             changed: state.member,
             updatedAt: now(),
@@ -1005,7 +1081,9 @@ export const behavior = {
         if (!isObject(config)) throw new Error("Mattermost returned a configuration that is not a JSON object");
         const sections = args.sections ?? [];
         const env = await environmentOverrides(client, ctx);
-        const picked = pickSections(config, sections);
+        // Mattermost masks known secrets; redact again by name as a second line
+        // of defence (older servers, plugin settings it does not flag).
+        const picked = redactConfig(pickSections(config, sections));
         const handle = await ctx.writeResource("config", "config", {
           serverUrl: ctx.globalArgs.url,
           sections,
@@ -1109,10 +1187,12 @@ export const behavior = {
           checkedAt: now(),
         };
 
+        // Time one ping without retries, so the response time is a real one.
+        const pingClient = clientFor({ ...ctx, globalArgs: { ...ctx.globalArgs, maxRetries: 0 } });
         const started = performance.now();
         let ping: ApiObject | null = null;
         try {
-          ping = await client.get<ApiObject>("/system/ping", { get_server_status: true, use_rest_semantics: true });
+          ping = await pingClient.get<ApiObject>("/system/ping", { get_server_status: true, use_rest_semantics: true });
         } catch (err) {
           // Before 9.6, an unhealthy server answers 500 with the status body.
           record.error = err instanceof Error ? err.message : String(err);

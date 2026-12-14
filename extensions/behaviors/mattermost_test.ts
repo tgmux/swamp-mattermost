@@ -378,3 +378,151 @@ Deno.test("token-valid check passes for a working token and fails on 401", async
   assertEquals(bad.result.pass, false);
   assertStringIncludes(bad.result.errors![0], "HTTP 401");
 });
+
+// ------------------------------------------------------------------ review findings
+
+Deno.test("patch_config notices an ignored boolean whose name contains 'Token'", async () => {
+  const server = new FakeMattermost();
+  server.ignoredOnPatch.add("ServiceSettings.EnableUserAccessTokens");
+  const t = createModelTestContext({ globalArgs, methodName: "patch_config" });
+  await withMockedFetch(server.handle, async () => {
+    await assertRejects(
+      () => methods.patch_config.execute({ patch: { ServiceSettings: { EnableUserAccessTokens: true } } }, t.context),
+      Error,
+      "did not take the requested value",
+    );
+  });
+  const [change] = written(t)[0].data.changes as Array<Record<string, unknown>>;
+  assertEquals(change.status, "not-applied");
+  assertEquals(change.redacted, false);
+});
+
+Deno.test("patch_config never stores secrets: dry run, empty current value, nested objects", async () => {
+  const server = new FakeMattermost();
+  const dry = await run(server, "patch_config", {
+    patch: { ServiceSettings: { SplitKey: "sk-REAL-SECRET", ExtraObject: { SMTPPassword: "hunter2", Port: 25 } } },
+    dryRun: true,
+  });
+  const applied = await run(server, "patch_config", {
+    patch: { ServiceSettings: { SplitKey: "sk-REAL-SECRET", ExtraObject: { SMTPPassword: "hunter2", Port: 25 } } },
+  });
+  for (const t of [dry, applied]) {
+    const stored = JSON.stringify(written(t)[0].data);
+    assert(!stored.includes("sk-REAL-SECRET"), stored);
+    assert(!stored.includes("hunter2"), stored);
+    assertStringIncludes(stored, '"Port":25');
+  }
+});
+
+Deno.test("patch_config refuses an empty object that would replace a section", async () => {
+  const server = new FakeMattermost();
+  await assertRejects(
+    () => run(server, "patch_config", { patch: { ServiceSettings: {} } }),
+    Error,
+    "would replace the whole section",
+  );
+  assertEquals(server.writes(), []);
+});
+
+Deno.test("get_config redacts secrets Mattermost left unmasked", async () => {
+  const server = new FakeMattermost();
+  (server.config.ServiceSettings as Record<string, unknown>).SplitKey = "sk-unmasked";
+  const t = await run(server, "get_config", {});
+  const stored = JSON.stringify(written(t)[0].data);
+  assert(!stored.includes("sk-unmasked"));
+  assertStringIncludes(stored, '"EnableUserAccessTokens":false');
+});
+
+Deno.test("admin changes work under a custom permission scheme, and guests are refused", async () => {
+  const server = new FakeMattermost();
+  server.roleNames = {
+    teamUser: "custom_team_user",
+    teamAdmin: "custom_team_admin",
+    channelUser: "custom_channel_user",
+    channelAdmin: "custom_channel_admin",
+  };
+  const team = server.addTeam("eng");
+  server.addUser("kim");
+  const t = await run(server, "add_team_member", { team: "eng", user: "kim", admin: true });
+  assertEquals(written(t)[0].data.admin, true);
+  assertEquals(written(t)[0].data.roles, ["custom_team_user", "custom_team_admin"]);
+  assert(server.writes().some((w) => w.endsWith("/schemeRoles")));
+
+  const guest = server.addUser("gus");
+  server.teamMembers.set(`${team.id}/${guest.id}`, { roles: "team_guest", scheme_guest: true, delete_at: 0 });
+  await assertRejects(() => run(server, "add_team_member", { team: "eng", user: "gus", admin: true }), Error, "guest");
+});
+
+Deno.test("deactivate_user and set_user_roles refuse the token's own account unless allowSelf", async () => {
+  const server = new FakeMattermost();
+  await withMockedFetch(server.handle, () => fetch("https://chat.example.com/api/v4/users/me"));
+  await assertRejects(() => run(server, "deactivate_user", { user: "admin-me" }), Error, "allowSelf");
+  await assertRejects(
+    () => run(server, "set_user_roles", { user: "admin-me", roles: ["system_user"] }),
+    Error,
+    "allowSelf",
+  );
+  assertEquals(server.writes(), []);
+  const t = await run(server, "deactivate_user", { user: "admin-me", allowSelf: true });
+  assertEquals(written(t)[0].data.active, false);
+});
+
+Deno.test("create_user matches existing accounts by exact username only", async () => {
+  const server = new FakeMattermost();
+  const victim = server.addUser("victim", { email: "vic@example.com" });
+  // Neither an email address nor an id is accepted as a username, so neither can match another account.
+  for (const username of ["vic@example.com", String(victim.id)]) {
+    await assertRejects(
+      () => run(server, "create_user", { username, email: "x@example.com", password: "pw" }),
+      Error,
+    );
+  }
+  server.addUser("vic"); // username "vic" exists: exact match, nothing created
+  await run(server, "create_user", { username: "vic", email: "vic2@example.com", password: "pw" });
+  await run(server, "create_user", { username: "vicky", email: "vicky@example.com", password: "pw" });
+  assertEquals(server.writes(), ["POST /users"]);
+});
+
+Deno.test("create_user refuses a password together with an auth service", async () => {
+  await assertRejects(
+    () =>
+      run(new FakeMattermost(), "create_user", {
+        username: "sso",
+        email: "sso@example.com",
+        password: "pw",
+        authService: "saml",
+        authData: "sso",
+      }),
+    Error,
+    "not both",
+  );
+});
+
+Deno.test("references that are not names are refused before any request", async () => {
+  const server = new FakeMattermost();
+  for (const ref of ["..", ".", "a/b", "x?y"]) {
+    await assertRejects(() => run(server, "get_user", { user: ref }), Error, "Invalid user reference");
+  }
+  assertEquals(server.log, []);
+});
+
+Deno.test("list_channels does not report truncation when nothing was left out", async () => {
+  const server = new FakeMattermost();
+  const team = server.addTeam("eng");
+  for (const n of ["a", "b", "c"]) server.addChannel(team, n);
+  const t = await run(server, "list_channels", { team: "eng", include: ["public", "private"], limit: 3 });
+  assertEquals(written(t)[0].data.count, 3);
+  assertEquals(written(t)[0].data.truncated, false);
+});
+
+Deno.test("the server url may not carry credentials", () => {
+  const parsed = behavior.globalArguments.safeParse({ url: "https://user:pw@chat.example.com", token: "x" });
+  assertEquals(parsed.success, false);
+});
+
+Deno.test("record names stay portable for usernames ending in a dot", async () => {
+  const server = new FakeMattermost();
+  server.addUser("john.");
+  const t = await run(server, "get_user", { user: "john." });
+  assertEquals(written(t)[0].name, "user-john%2E");
+});

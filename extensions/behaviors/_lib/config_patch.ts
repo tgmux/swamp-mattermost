@@ -60,7 +60,11 @@ const UNPATCHABLE: Array<{ prefix: string; reason: string }> = [
   },
 ];
 
-const SECRET_NAME = /(password|secret|salt|token|privatekey|apikey|accesskey|datasource|credentials)/i;
+// Names of settings whose string values are secrets. Only strings are
+// redacted by name: booleans such as EnableUserAccessTokens stay visible.
+const SECRET_NAME = /(password|secret|salt|token|privatekey|apikey|accesskey|datasource|credentials|key$)/i;
+
+const has = (o: JsonObject, k: string) => Object.hasOwn(o, k);
 
 /** True for a plain JSON object (not an array or null). */
 export function isObject(v: unknown): v is JsonObject {
@@ -77,16 +81,31 @@ function kind(v: unknown): string {
 export function getPath(obj: unknown, segments: string[]): unknown {
   let cur: unknown = obj;
   for (const s of segments) {
-    if (!isObject(cur) || !(s in cur)) return undefined;
+    if (!isObject(cur) || !has(cur, s)) return undefined;
     cur = cur[s];
   }
   return cur;
 }
 
-/** True when a setting's value is a secret that must not be stored. */
-export function isSecret(path: string, ...values: unknown[]): boolean {
-  const name = path.split(".").pop() ?? "";
-  return SECRET_NAME.test(name) || values.some((v) => v === MASKED);
+/**
+ * Copies `value` with every secret replaced by {@link REDACTED}: strings (and
+ * strings in arrays) under a secret-looking name, and anything Mattermost
+ * masked. Objects are walked, so nested secrets are found too.
+ */
+export function redactDeep(name: string, value: unknown): unknown {
+  if (value === MASKED) return REDACTED;
+  if (typeof value === "string") return SECRET_NAME.test(name) && value !== "" ? REDACTED : value;
+  if (Array.isArray(value)) return value.map((v) => redactDeep(name, v));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactDeep(k, v)]));
+  return value;
+}
+
+/** True when `value` holds Mattermost's mask anywhere inside it. */
+function containsMask(value: unknown): boolean {
+  if (value === MASKED) return true;
+  if (Array.isArray(value)) return value.some(containsMask);
+  if (isObject(value)) return Object.values(value).some(containsMask);
+  return false;
 }
 
 /** Lists the settings a patch sets. Objects in the patch are walked; anything else is a value. */
@@ -128,7 +147,7 @@ export function validatePatch(
     }
     const parent = getPath(current, leaf.segments.slice(0, -1));
     const key = leaf.segments[leaf.segments.length - 1];
-    if (!isObject(parent) || !(key in parent)) {
+    if (!isObject(parent) || !has(parent, key)) {
       if (!allowUnknownKeys) {
         problems.push(
           `${leaf.path}: not a setting this server has (check the spelling and case; pass allowUnknownKeys to send it anyway)`,
@@ -137,6 +156,10 @@ export function validatePatch(
       continue;
     }
     const before = parent[key];
+    if (isObject(before) && isObject(leaf.value) && Object.keys(leaf.value).length === 0) {
+      problems.push(`${leaf.path}: an empty object would replace the whole section; set the values inside it instead`);
+      continue;
+    }
     if (before !== null && leaf.value !== null && kind(before) !== kind(leaf.value)) {
       problems.push(`${leaf.path}: expects ${kind(before)}, got ${kind(leaf.value)}`);
     }
@@ -164,46 +187,52 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
   }
   if (isObject(a) && isObject(b)) {
     const ka = Object.keys(a);
-    return ka.length === Object.keys(b).length && ka.every((k) => k in b && jsonEqual(a[k], b[k]));
+    return ka.length === Object.keys(b).length && ka.every((k) => has(b, k) && jsonEqual(a[k], b[k]));
   }
   return false;
 }
 
 /**
  * Describes each setting before a change (`after` undefined: a dry run) or
- * after one. Secret values are replaced with {@link REDACTED}.
+ * after one. Values are compared as sent and read back, but stored only in
+ * redacted form (see {@link redactDeep}). A setting Mattermost masks cannot
+ * be compared, so it is reported `applied-unverified`.
  */
 export function describeChanges(leaves: PatchLeaf[], before: JsonObject, after?: JsonObject): ChangeEntry[] {
   return leaves.map((leaf) => {
+    const name = leaf.segments[leaf.segments.length - 1];
     const b = getPath(before, leaf.segments);
     const a = after === undefined ? undefined : getPath(after, leaf.segments);
-    const redacted = isSecret(leaf.path, b, a);
     let status: ChangeEntry["status"];
     if (after === undefined) {
-      status = !redacted && jsonEqual(b, leaf.value) ? "unchanged" : "would-change";
-    } else if (redacted) {
+      status = !containsMask(b) && jsonEqual(b, leaf.value) ? "unchanged" : "would-change";
+    } else if (containsMask(a)) {
       status = "applied-unverified";
     } else if (jsonEqual(a, leaf.value)) {
-      status = jsonEqual(b, leaf.value) ? "unchanged" : "changed";
+      status = !containsMask(b) && jsonEqual(b, leaf.value) ? "unchanged" : "changed";
     } else {
       status = "not-applied";
     }
-    const hide = (v: unknown) => (redacted && v !== undefined ? REDACTED : v ?? null);
-    return {
-      path: leaf.path,
-      before: hide(b),
-      requested: hide(leaf.value),
-      after: after === undefined ? null : hide(a),
-      status,
-      redacted,
+    const stored = {
+      before: redactDeep(name, b ?? null),
+      requested: redactDeep(name, leaf.value),
+      after: after === undefined ? null : redactDeep(name, a ?? null),
     };
+    const redacted = !jsonEqual(stored.before, b ?? null) || !jsonEqual(stored.requested, leaf.value) ||
+      (after !== undefined && !jsonEqual(stored.after, a ?? null));
+    return { path: leaf.path, ...stored, status, redacted };
   });
+}
+
+/** Redacts secrets throughout a configuration (see {@link redactDeep}). */
+export function redactConfig(config: JsonObject): JsonObject {
+  return redactDeep("", config) as JsonObject;
 }
 
 /** Keeps only the named top-level sections of a configuration. */
 export function pickSections(config: JsonObject, sections: string[]): JsonObject {
   if (sections.length === 0) return config;
-  const missing = sections.filter((s) => !(s in config));
+  const missing = sections.filter((s) => !has(config, s));
   if (missing.length > 0) {
     throw new Error(`Config sections not found on this server: ${missing.join(", ")}`);
   }

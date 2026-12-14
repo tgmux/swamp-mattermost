@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import { withMockedFetch } from "@swamp-club/swamp-testing";
 import { apiRoot, MattermostApiError, MattermostClient } from "./client.ts";
 
@@ -69,8 +69,55 @@ Deno.test("paginate stops on a short page", async () => {
 });
 
 Deno.test("paginate flags truncation when the limit cuts it short", async () => {
-  const page = () => Response.json(Array.from({ length: 200 }, (_, i) => ({ id: String(i) })));
-  const { result } = await withMockedFetch([page()], () => client().paginate("/users", {}, 200));
+  const page = (n: number) => Response.json(Array.from({ length: n }, (_, i) => ({ id: String(i) })));
+  const { result } = await withMockedFetch([page(200), page(5)], () => client().paginate("/users", {}, 200));
   assertEquals(result.items.length, 200);
   assertEquals(result.truncated, true);
+});
+
+Deno.test("paginate at exactly the limit looks ahead and reports no truncation when nothing is left", async () => {
+  const page = (n: number) => Response.json(Array.from({ length: n }, (_, i) => ({ id: String(i) })));
+  const { result, calls } = await withMockedFetch([page(200), page(0)], () => client().paginate("/users", {}, 200));
+  assertEquals(result.truncated, false);
+  assertEquals(calls.length, 2);
+});
+
+const TOKEN = "abcdefghij1234567890abcdef";
+
+Deno.test("a token with a line break is refused without echoing it", () => {
+  const err = assertThrows(() =>
+    new MattermostClient({ baseUrl: "https://chat.example.com", token: "abc\nSECRETPART" })
+  );
+  assertEquals(String(err).includes("SECRETPART"), false);
+});
+
+Deno.test("the token is removed from network errors and response bodies", async () => {
+  const c = new MattermostClient({ baseUrl: "https://chat.example.com", token: TOKEN, maxRetries: 0, sleep: noSleep });
+  await withMockedFetch(() => Promise.reject(new TypeError(`bad header "Bearer ${TOKEN}"`)), async () => {
+    const err = await assertRejects(() => c.get("/users/me"), MattermostApiError);
+    assertEquals(err.message.includes(TOKEN), false);
+    assertStringIncludes(err.message, "[token]");
+  });
+  await withMockedFetch([Response.json({ message: `bad token ${TOKEN}` }, { status: 401 })], async () => {
+    const err = await assertRejects(() => c.get("/users/me"), MattermostApiError);
+    assertEquals(err.message.includes(TOKEN), false);
+  });
+});
+
+Deno.test("a cancelled run stops waiting between retries", async () => {
+  const ctl = new AbortController();
+  const c = new MattermostClient({
+    baseUrl: "https://chat.example.com",
+    token: TOKEN,
+    maxRetries: 3,
+    signal: ctl.signal,
+  });
+  await withMockedFetch(() => {
+    setTimeout(() => ctl.abort(new Error("cancelled")), 10);
+    return new Response("", { status: 429, headers: { "Retry-After": "30" } });
+  }, async () => {
+    const started = Date.now();
+    await assertRejects(() => c.get("/users"), Error, "cancelled");
+    assertEquals(Date.now() - started < 5000, true);
+  });
 });

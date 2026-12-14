@@ -136,6 +136,7 @@ export const MembershipSchema = z.object({
   userId: z.string(),
   username: z.string(),
   member: z.boolean(),
+  admin: z.boolean().describe("Team or channel admin (scheme admin)"),
   roles: z.array(z.string()),
   changed: z.boolean().describe("False when the user was already in the requested state"),
   updatedAt: z.string(),
@@ -211,7 +212,9 @@ function iso(o: ApiObject, key: string): string | null {
 /** Throws unless `o` looks like a Mattermost object with an id. */
 export function requireObject(o: unknown, what: string): ApiObject {
   if (!o || typeof o !== "object" || Array.isArray(o) || typeof (o as ApiObject).id !== "string") {
-    throw new Error(`Mattermost returned an unexpected ${what}: ${JSON.stringify(o)?.slice(0, 200)}`);
+    // Describe the shape only: the body may be a list of other users' details.
+    const shape = Array.isArray(o) ? `a list of ${o.length} items` : o === null ? "null" : typeof o;
+    throw new Error(`Mattermost returned ${shape} where a ${what} was expected`);
   }
   return o as ApiObject;
 }
